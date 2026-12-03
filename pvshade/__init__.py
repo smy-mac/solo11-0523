@@ -1,0 +1,1 @@
+"""Offline photovoltaic training ledger."""
