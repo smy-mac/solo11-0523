@@ -19,3 +19,9 @@ STARTUP = 250
 CAPACITY = 18000
 CHARGE = Fraction(9, 10)
 DISCHARGE = Fraction(4, 5)
+# Maintenance-shift conduction training quota: in any 10 consecutive integer
+# seconds a registered wiring segment may have its bypass diode conducting
+# for at most 5 seconds.  Conduction is counted per whole second; outage time
+# still advances the sliding window.
+BYPASS_WINDOW = 10
+BYPASS_MAX = 5

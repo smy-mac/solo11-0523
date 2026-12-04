@@ -34,9 +34,14 @@ CREATE TABLE IF NOT EXISTS fragments (
     point TEXT REFERENCES points(id), event TEXT NOT NULL REFERENCES events(id), data TEXT NOT NULL,
     PRIMARY KEY(step, start)
 );
+CREATE TABLE IF NOT EXISTS conduct (
+    segment TEXT NOT NULL, second INTEGER NOT NULL, voltage INTEGER NOT NULL,
+    step TEXT, fragment_start INTEGER, event TEXT NOT NULL REFERENCES events(id), seq INTEGER,
+    PRIMARY KEY(segment, second)
+);
 '''
 TABLES = ('state', 'events', 'trackers', 'observations', 'light', 'moves', 'strings',
-          'wiring', 'bypass', 'points', 'steps', 'fragments')
+          'wiring', 'bypass', 'points', 'steps', 'fragments', 'conduct')
 
 
 class Problem(Exception):

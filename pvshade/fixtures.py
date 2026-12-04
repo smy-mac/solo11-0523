@@ -4,7 +4,7 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import circuit, dispatch, rules as r, tracker
+from . import circuit, dispatch, rules as r, selection, tracker
 from .store import (Problem, WriteFault, audit, choice, connect, dump, execute, invalid,
                     natural, ratio, save, state, text)
 
@@ -58,13 +58,23 @@ def initialize(db, args, context):
         dispatch.save_inverter(db, inventory, r.STARTUP)
         save(db, 'frontier', time)
         result['inverter'] = dispatch.inverter(db)
+    quotas = args.get('quotas')
+    if quotas:
+        registered = {}
+        for entry in quotas:
+            wired = db.execute('SELECT 1 FROM wiring WHERE segment=?', (entry['segment'],)).fetchone()
+            if not wired:
+                invalid({'quota_segment_not_wired': entry['segment']})
+            registered[entry['segment']] = {'window': entry['window'], 'max': entry['max']}
+        save(db, 'conduct_quotas', registered)
+        result['quotas'] = registered
     return result
 
 
 ACTIONS = {'init': (initialize, {}, {
     'mode': (choice('linked', 'tracker', 'circuit', 'dispatch'), 'linked'),
     'time': (natural, 0), 'array': (text, 'training'), 'strings': (wiring, None),
-    'inventory': (ratio, '0'),
+    'inventory': (ratio, '0'), 'quotas': (selection.quota_registration, None),
 })}
 DUAL = {'S1': ['R1', 'R2', 'R3'], 'S2': ['F1', 'F2', 'F3']}
 
