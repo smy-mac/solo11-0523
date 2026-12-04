@@ -12,6 +12,7 @@ python3 -B -m pvshade --help
 python3 -B -m pvshade tracker --help
 python3 -B -m pvshade circuit --help
 python3 -B -m pvshade dispatch --help
+python3 -B -m pvshade dispatch report --help
 python3 -B -m pvshade --db "$scratch/site.db" init
 python3 -B -m pvshade --db "$scratch/demo.db" demo
 python3 -B -m pvshade --db "$scratch/demo.db" audit
@@ -44,8 +45,19 @@ python3 -B -m unittest
 | `dispatch offline` | `step`, `outage` | 从前沿结清已计划区间，`outage` 是停供回执名，库存保持原值，逆变回冷。 |
 | `dispatch resume` | `step`, `cursor`, `time`, `point?`, `cut?`, `outage?`, `target?`, `array?` | 原步暂停且 `cursor` 与当前游标一致。恢复时刻在游标至原终点之间。恢复发电须提供当前点，恰好恢复到终点可省略。`target` 若提供须等于原目标。继续断电可提交新的 `cut` 和 `outage`。 |
 | `dispatch stop` | `time`, `receipt` | 当前前沿无未完成步。`receipt` 为停机回执名。 |
+| `dispatch report` | `applications` | 离线报送至多 8 张待开单，每张给出唯一 `certificate` 单号、`source` 组串、已结清片段 `step` 与 `start`、以及以交流焦耳计的 `energy`。整批按账面归属选一组无被支配的子集，优先成单数、随后获证电量，其余单拒绝。回执持久保存，重试返回原回执。 |
 
 联办库的太阳、转位和旁路动作都在当前前沿登记，同一时刻按事件 `seq` 排序。停电后先登记断点处修复，再恢复。需要跨过空白时先计划并记录停供。独立跟踪或电路库按非递减的事件时刻受理。跟踪实位版本仅随实测角变化，锁状态通过实时互锁和自己的事件历史保留。旁路状态不变时保留本次回执，沿用原实况版本。
+
+### 来源凭单
+
+`dispatch report` 把每段已结清片段净存入缓冲的电量按该段实际采用的母线电压和各串电流份额记入来源：串在总功率中的占比就是它在该段存入的库存。直供、停供、弃能和损耗都不进入来源。期初库存单列为 `unknown`，可以解释真实取电，但不能用于具名凭单。凭单只认经过充电和放电两道效率折算后才交付的交流电量：每 1 J 交流凭单钉住 `1/(0.8×0.95) = 25/19` J 来源库存，全部用精确分数。
+
+核单时按 `[start,end)` 的时间顺序推进来源分配。每段的实取库存必须全部从当时已有的来源和期初库存扣除；未开单的部分可以换一种账面归属，已开单的来源、片段和电量固定。后面才充入的电不能记到前面的放电。后续转角或重算工作点只新增片段，不改变先前存入的来源。两本物理账可以放电总量相同而来源承诺不同。
+
+若可签组合有多个，只选在成单数和获证电量上都无法被另一组合同时赶上且至少一项被超过的组合；其中优先成单数，再优先获证电量，最后按单号字典序。回执的 `preference`、`tie_break` 和 `alternatives` 写明采用的优先项和未被采用的组合，`rejected` 说明某单是未入选还是来源额度不足。
+
+`dispatch inspect` 与 `dispatch inspect --batch 批次事件号` 返回持久回执、凭单、按来源的 `deposited`、`certified_stored` 和 `available_ac`，以及一份可重做的 `allocations` 分配表。`no_withdrawal`、`fragment_open`、`certificate_exists`、`insufficient_credit` 拒绝不改动物理片段或库存。
 
 以下命令在上方初始化的 `site.db` 上结清首个带电片段。
 
@@ -62,7 +74,7 @@ python3 -B -m pvshade --db "$scratch/site.db" dispatch inspect --step shift-1
 python3 -B -m pvshade --db "$scratch/site.db" audit
 ```
 
-`inspect` 提供计划、实际状态、历史修订和相应子系统的拒绝记录。电路可选 `--point` 和 `--voltage 0..36`，调度可选 `--step`。电压、电流、功率、能量、时间和角度分别用 V、A、W、J、s 和度。能量和派生时长以精确分数字符串输出。`withdrawal` 是库存取量，`charge` 是输入缓冲的直流量，`curtailed` 是弃能，`shortfall` 是目标缺口。每段记录的 `inverter_end` 包含断电回冷后的状态。所有区间使用 `[start,end)`。
+`inspect` 提供计划、实际状态、历史修订和相应子系统的拒绝记录。电路可选 `--point` 和 `--voltage 0..36`，调度可选 `--step`，凭单可选 `--batch`。电压、电流、功率、能量、时间和角度分别用 V、A、W、J、s 和度。能量和派生时长以精确分数字符串输出。`withdrawal` 是库存取量，`charge` 是输入缓冲的直流量，`curtailed` 是弃能，`shortfall` 是目标缺口。每段记录的 `inverter_end` 包含断电回冷后的状态。所有区间使用 `[start,end)`。
 
 ## 退出状态与错误码
 
@@ -78,5 +90,6 @@ python3 -B -m pvshade --db "$scratch/site.db" audit
 - `already_initialized`、`not_initialized`、`schema_version`、`event_conflict`、`audit_mismatch`。
 - `not_frontier`、`time_regression`、`move_exists`、`move_status`、`same_angle`、`stale_tracker`、`locked`、`motion_occupied`、`receipt_angle`、`stale_bypass`。
 - `step_exists`、`step_status`、`step_occupied`、`stale_point`、`wrong_array`、`no_positive_power`、`voltage_out_of_range`、`invalid_cut`、`stale_cursor`、`invalid_resume_time`、`target_changed`。
+- `fragment_open`、`no_withdrawal`、`certificate_exists`、`insufficient_credit`。
 
 有效动作和业务拒绝按提交顺序保存。审计在临时空库重放并核对动作结果、幂等结论及持久化实体。合成断电提交前缀实绩，事务故障回滚当前动作，可用原请求重试。

@@ -34,9 +34,13 @@ CREATE TABLE IF NOT EXISTS fragments (
     point TEXT REFERENCES points(id), event TEXT NOT NULL REFERENCES events(id), data TEXT NOT NULL,
     PRIMARY KEY(step, start)
 );
+CREATE TABLE IF NOT EXISTS certificates (
+    id TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES events(id), data TEXT NOT NULL
+);
 '''
 TABLES = ('state', 'events', 'trackers', 'observations', 'light', 'moves', 'strings',
-          'wiring', 'bypass', 'points', 'steps', 'fragments')
+          'wiring', 'bypass', 'points', 'steps', 'fragments', 'certificates')
+SCHEMA_VERSION = 2
 
 
 class Problem(Exception):
@@ -110,8 +114,12 @@ def connect(path):
         db.execute('PRAGMA foreign_keys=ON')
         version = db.execute('PRAGMA user_version').fetchone()[0]
         if version == 0:
-            db.executescript('BEGIN IMMEDIATE;\n' + SCHEMA + '\nPRAGMA user_version=1; COMMIT;')
-        elif version != 1:
+            db.executescript('BEGIN IMMEDIATE;\n' + SCHEMA + f'\nPRAGMA user_version={SCHEMA_VERSION}; COMMIT;')
+        elif version == 1:
+            db.executescript('BEGIN IMMEDIATE;\nCREATE TABLE IF NOT EXISTS certificates (\n'
+                             '    id TEXT PRIMARY KEY, batch TEXT NOT NULL, data TEXT NOT NULL\n);\n'
+                             f'PRAGMA user_version={SCHEMA_VERSION}; COMMIT;')
+        elif version != SCHEMA_VERSION:
             raise Problem('schema_version', version)
     except BaseException:
         db.close()
@@ -178,8 +186,8 @@ def normalize(action, payload, required, optional):
 
 
 def execute(db, action, payload, *, after_inventory=None):
-    from . import tracker, circuit, dispatch, fixtures
-    actions = fixtures.ACTIONS | tracker.ACTIONS | circuit.ACTIONS | dispatch.ACTIONS
+    from . import tracker, circuit, dispatch, batches, fixtures
+    actions = fixtures.ACTIONS | tracker.ACTIONS | circuit.ACTIONS | dispatch.ACTIONS | batches.ACTIONS
     handler, required, optional = actions[action]
     request = normalize(action, payload, required, optional)
     args = request['args']

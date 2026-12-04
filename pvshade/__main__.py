@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from . import circuit, dispatch, fixtures, tracker
+from . import batches, circuit, dispatch, fixtures, tracker
 from .store import Problem, WriteFault, audit, connect, dump, execute, invalid, many
 
 SYSTEMS = {'tracker': tracker, 'circuit': circuit, 'dispatch': dispatch}
@@ -30,8 +30,12 @@ def parser():
             inspect.add_argument('--voltage', type=int, help='integer common bus voltage')
         if name == 'dispatch':
             inspect.add_argument('--step', help='business step ID')
+            inspect.add_argument('--batch', help='certificate batch event ID')
         for action, _, _ in module.ACTIONS.values():
             write = operations.add_parser(action.__name__, help=f'record {action.__name__}')
+            write.add_argument('--input', type=Path, required=True, help='local JSON action request')
+        if name == 'dispatch':
+            write = operations.add_parser('report', help='record an offline certificate batch')
             write.add_argument('--input', type=Path, required=True, help='local JSON action request')
     return root
 
@@ -69,6 +73,7 @@ def handle(db, args):
                 result = circuit.inspect(db, args.point, args.voltage)
             elif args.command == 'dispatch':
                 result = dispatch.inspect(db, args.step)
+                result['certificates'] = batches.query(db, args.batch)
             else:
                 result = tracker.inspect(db)
             events = many(db, "SELECT json_object('seq',seq,'event_id',id,'request',json(request),"
