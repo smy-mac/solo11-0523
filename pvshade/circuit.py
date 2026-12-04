@@ -75,16 +75,26 @@ def point(db, key):
     return locate(one(db, 'SELECT data FROM points WHERE id=?', key), key)
 
 
+def projected(db, repairs=()):
+    """In-memory work point for current inputs with named bypasses treated healthy."""
+    sig = signature(db)
+    rows = db.execute('SELECT id,data FROM strings ORDER BY id')
+    strings = {key: json.loads(data)['segments'] for key, data in rows}
+    light = one(db, 'SELECT data FROM light WHERE id=?', sig['light'])
+    states = {segment: bypass_revision(db, segment)['state'] for segment in sig['bypass']}
+    for segment in repairs:
+        states[segment] = 'healthy'
+    return workpoint(strings, light['limits'], states)
+
+
 def solve(db, args, context):
     sig = signature(db)
     old = one(db, 'SELECT data FROM points WHERE signature=?', dump(sig))
     if old:
         return {'point': old, 'reused': True}
-    rows = db.execute('SELECT id,data FROM strings ORDER BY id')
-    strings = {key: json.loads(data)['segments'] for key, data in rows}
+    data = projected(db)
     light = one(db, 'SELECT data FROM light WHERE id=?', sig['light'])
     bypasses = {segment: bypass_revision(db, segment) for segment in sig['bypass']}
-    data = workpoint(strings, light['limits'], {key: value['state'] for key, value in bypasses.items()})
     source = 'synthetic_array' if light['source'] == 'synthetic_light' else 'tracker_array'
     data.update(id=args['event_id'], signature=sig, light=light, bypass=bypasses,
                 source=source, seq=context['seq'])

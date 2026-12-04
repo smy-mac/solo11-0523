@@ -40,12 +40,15 @@ python3 -B -m unittest
 | `circuit bypass` | `time`, `segment`, `revision`, `state` | 已接入段的当前预期旁路修订，期初为 1。`state` 为 `open` 或 `healthy`，后者也用于修复。 |
 | `circuit solve` | 无额外字段 | 求解或复用当前输入签名的工作点。结果 `point.id` 用于调度，复用时沿用原点 ID。 |
 | `dispatch plan` | `step`, `start`, `end`, `target` | 新业务步号和非空区间。可提前计划。 |
+| `dispatch order` | `step`, `start`, `cut`, `resume`, `end`, `minimum`, `total`, `first_cap`, `second_cap`, `repair?` | 接一张跨停供的按焦耳交付工单，同时创建同名业务步：首窗 `[start,cut)`，停供 `[cut,resume)`，尾窗 `[resume,end)`。`minimum` 是首窗至少交付的电量，`total` 是两窗恰好共交的电量，`first_cap`、`second_cap` 是各窗恒定交流功率设定值上限。`repair` 可声明停供期间预期修好的一段开路旁路。接单排练以当前合格工作点核算首窗，按相同受光和接线推演修复后的尾窗共同母线工作点；不修旁路、不发布工作点、不预记交付。启动债、交流上限、库存损耗和跨停供保留的方向锁都计入可行性。找不到符合工单的设定值对则拒绝，前沿和库存保持原值。 |
 | `dispatch settle` | `step`, `point`, `cut?`, `outage?`, `array?` | 已计划步从前沿开工，引用当前签名中合格的最优工作点。如提交中断，`cut` 须在开工与原终点之间，并提供 `outage` 回执名。`array` 若提供须匹配本站阵列名。 |
 | `dispatch offline` | `step`, `outage` | 从前沿结清已计划区间，`outage` 是停供回执名，库存保持原值，逆变回冷。 |
 | `dispatch resume` | `step`, `cursor`, `time`, `point?`, `cut?`, `outage?`, `target?`, `array?` | 原步暂停且 `cursor` 与当前游标一致。恢复时刻在游标至原终点之间。恢复发电须提供当前点，恰好恢复到终点可省略。`target` 若提供须等于原目标。继续断电可提交新的 `cut` 和 `outage`。 |
 | `dispatch stop` | `time`, `receipt` | 当前前沿无未完成步。`receipt` 为停机回执名。 |
 
 联办库的太阳、转位和旁路动作都在当前前沿登记，同一时刻按事件 `seq` 排序。停电后先登记断点处修复，再恢复。需要跨过空白时先计划并记录停供。独立跟踪或电路库按非递减的事件时刻受理。跟踪实位版本仅随实测角变化，锁状态通过实时互锁和自己的事件历史保留。旁路状态不变时保留本次回执，沿用原实况版本。
+
+工单步仍经原 `settle`、`resume` 入口执行，两个带电窗口属于同一个原业务步：停供照常使逆变器回冷，首次实际充放电确定的方向跨过停供保留。首窗按接单获准的设定值结清，必须在申报断点切断并给出停供回执名，实交低于 `minimum` 或超过 `total` 都会被拒绝。复电时刻须为申报的尾窗起点，且不再接受 `target`、`cut`；系统按当前合格工作点和已入账交流电量重核余量，尾窗设定值按剩余欠量算出，交不够则拒绝，已交电量、库存、方向和游标保留，停供片段也不补记。接单默认取舍为 `front_load`（首窗上限内尽量在停供前多交），回执的 `order` 写明采用安排、两窗预计各交电量和首窗获准设定值。工单步不可 `offline`。没有工单的旧报送沿用原规则。
 
 以下命令在上方初始化的 `site.db` 上结清首个带电片段。
 
@@ -77,6 +80,6 @@ python3 -B -m pvshade --db "$scratch/site.db" audit
 
 - `already_initialized`、`not_initialized`、`schema_version`、`event_conflict`、`audit_mismatch`。
 - `not_frontier`、`time_regression`、`move_exists`、`move_status`、`same_angle`、`stale_tracker`、`locked`、`motion_occupied`、`receipt_angle`、`stale_bypass`。
-- `step_exists`、`step_status`、`step_occupied`、`stale_point`、`wrong_array`、`no_positive_power`、`voltage_out_of_range`、`invalid_cut`、`stale_cursor`、`invalid_resume_time`、`target_changed`。
+- `step_exists`、`step_status`、`step_occupied`、`stale_point`、`wrong_array`、`no_positive_power`、`voltage_out_of_range`、`invalid_cut`、`stale_cursor`、`invalid_resume_time`、`target_changed`、`order_infeasible`、`order_shortfall`、`order_offline`。
 
 有效动作和业务拒绝按提交顺序保存。审计在临时空库重放并核对动作结果、幂等结论及持久化实体。合成断电提交前缀实绩，事务故障回滚当前动作，可用原请求重试。

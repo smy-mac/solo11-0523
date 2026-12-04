@@ -7,6 +7,7 @@ from .store import (Problem, dump, invalid, locate, many, natural, one, ratio,
 
 ENERGY = ('pv', 'startup', 'ac', 'target', 'shortfall', 'charge', 'withdrawal',
           'direct_pv', 'inverter_dc', 'inventory_change', 'inverter_loss', 'charge_loss', 'discharge_loss', 'curtailed')
+POLICY = 'front_load'
 
 
 def rating(voltage, power):
@@ -83,6 +84,58 @@ def plan(db, args, context):
     return {'step': record}
 
 
+def order(db, args, context):
+    """Accept a deferred energy order spanning one outage as a single business step."""
+    site = require(db, 'dispatch')
+    start, cut, resume_at, end = (args[key] for key in ('start', 'cut', 'resume', 'end'))
+    if not start < cut < resume_at < end:
+        invalid('expected start < cut < resume < end')
+    minimum, total = F(args['minimum']), F(args['total'])
+    if minimum > total:
+        invalid('minimum exceeds total')
+    cap = {'first': F(args['first_cap']), 'second': F(args['second_cap'])}
+    if one(db, 'SELECT data FROM steps WHERE id=?', args['step']):
+        raise Problem('step_exists', args['step'])
+    repair = args.get('repair')
+    if repair is not None and circuit.bypass_revision(db, repair)['state'] != 'open':
+        invalid(f'segment {repair} is not an open bypass')
+    before = inverter(db)
+    preview = {'first': circuit.projected(db),
+               'second': circuit.projected(db, (repair,) if repair else ())}
+    power = {}
+    for key, point in preview.items():
+        rating(point['selected']['voltage'], point['selected']['power'])
+        power[key] = point['selected']['power']
+    duration = {'first': cut - start, 'second': end - resume_at}
+    first = account(duration['first'], cap['first'], power['first'],
+                    before['inventory'], before['debt'], None)
+    delivery = min(total, F(first['ac']))
+    if delivery < minimum:
+        raise Problem('order_infeasible', {'minimum': str(minimum), 'deliverable': first['ac']})
+    setpoint = {'first': cap['first'] if F(first['ac']) <= total else total / first['generating_seconds']}
+    first = account(duration['first'], setpoint['first'], power['first'],
+                    before['inventory'], before['debt'], None)
+    delivery = F(first['ac'])
+    remainder = total - delivery
+    second = account(duration['second'], cap['second'], power['second'],
+                     first['inventory_end'], r.STARTUP, first['direction'])
+    if remainder > F(second['ac']):
+        raise Problem('order_infeasible', {'remainder': str(remainder), 'deliverable': second['ac']})
+    setpoint['second'] = F(0) if remainder == 0 else remainder / second['generating_seconds']
+    expected = {'first': str(delivery), 'second': str(remainder)}
+    record = {'step': args['step'], 'start': start, 'end': end, 'target': str(setpoint['first']),
+              'array': site['array'], 'status': 'planned', 'cursor': start, 'direction': None,
+              'plan_event': args['event_id'], 'rule': r.DISPATCH_VERSION,
+              'order': {'minimum': str(minimum), 'total': str(total),
+                        'caps': {key: str(value) for key, value in cap.items()},
+                        'cut': cut, 'resume': resume_at, 'repair': repair, 'policy': POLICY,
+                        'setpoints': {key: str(value) for key, value in setpoint.items()},
+                        'expected': expected}}
+    db.execute('INSERT INTO steps VALUES (?,?)', (args['step'], dump(record)))
+    return {'step': record, 'order': {'policy': POLICY, 'setpoints': record['order']['setpoints'],
+                                      'expected': expected, 'power': power}}
+
+
 def accepted_point(db, record, key, array=None):
     if array is not None and array != record['array']:
         raise Problem('wrong_array', array)
@@ -120,11 +173,12 @@ def cutoff(args, start, end):
     return args['cut']
 
 
-def append(db, record, end, args, context, point=None, *, outage=None):
+def append(db, record, end, args, context, point=None, *, outage=None, target=None):
     start = record['cursor']
     before = inverter(db)
     power = point['selected']['power'] if point else None
-    flow = account(end - start, record['target'], power, before['inventory'], before['debt'], record['direction'])
+    flow = account(end - start, record['target'] if target is None else target, power,
+                   before['inventory'], before['debt'], record['direction'])
     save_inverter(db, flow['inventory_end'], r.STARTUP if outage else flow['debt_end'])
     if context['after_inventory'] is not None:
         context['after_inventory']()
@@ -136,6 +190,7 @@ def append(db, record, end, args, context, point=None, *, outage=None):
                (record['step'], start, fragment['point'], args['event_id'], dump(fragment)))
     record.update(cursor=end, direction=flow['direction'])
     save(db, 'frontier', end)
+    return fragment
 
 
 def report(db, record):
@@ -161,15 +216,25 @@ def settle(db, args, context):
     require(db, 'dispatch')
     record = step(db, args['step'])
     assert_start(db, record)
+    contracted = record.get('order')
+    if contracted is not None and (args.get('cut') != contracted['cut'] or 'outage' not in args):
+        raise Problem('invalid_cut', contracted['cut'])
     end = cutoff(args, record['start'], record['end'])
     point = accepted_point(db, record, args['point'], args.get('array'))
-    append(db, record, end, args, context, point, outage=args.get('outage'))
+    fragment = append(db, record, end, args, context, point, outage=args.get('outage'))
+    if contracted is not None:
+        if F(fragment['ac']) < F(contracted['minimum']):
+            raise Problem('order_shortfall', {'minimum': contracted['minimum'], 'ac': fragment['ac']})
+        if F(fragment['ac']) > F(contracted['total']):
+            raise Problem('order_infeasible', {'total': contracted['total'], 'ac': fragment['ac']})
     return finish(db, record, args)
 
 
 def offline(db, args, context):
     require(db, 'dispatch')
     record = step(db, args['step'])
+    if record.get('order') is not None:
+        raise Problem('order_offline', record['step'])
     assert_start(db, record)
     append(db, record, record['end'], args, context, outage=args['outage'])
     return finish(db, record, args)
@@ -185,6 +250,14 @@ def resume(db, args, context):
         raise Problem('stale_cursor', cursor)
     if not cursor <= start <= end:
         raise Problem('invalid_resume_time', {'cursor': cursor, 'end': end})
+    contracted = record.get('order')
+    if contracted is not None:
+        if 'target' in args:
+            raise Problem('target_changed', record['target'])
+        if 'cut' in args or 'outage' in args:
+            raise Problem('invalid_cut', 'order steps span a single outage')
+        if start != contracted['resume']:
+            raise Problem('invalid_resume_time', contracted['resume'])
     if 'target' in args and args['target'] != record['target']:
         raise Problem('target_changed', record['target'])
     stop_at = cutoff(args, start, end)
@@ -193,10 +266,21 @@ def resume(db, args, context):
         raise Problem('wrong_array', args['array'])
     if start < end or 'point' in args:
         point = accepted_point(db, record, args.get('point'))
+    target = None
+    if contracted is not None:
+        delivered = sum((F(part['ac']) for part in
+                         many(db, 'SELECT data FROM fragments WHERE step=?', record['step'])), F(0))
+        remainder = F(contracted['total']) - delivered
+        before = inverter(db)
+        tail = account(end - start, contracted['caps']['second'], point['selected']['power'],
+                       before['inventory'], before['debt'], record['direction'])
+        if not F(0) <= remainder <= F(tail['ac']):
+            raise Problem('order_infeasible', {'remainder': str(remainder), 'deliverable': tail['ac']})
+        target = F(0) if remainder == 0 else remainder / tail['generating_seconds']
     if cursor < start:
         append(db, record, start, args, context, outage=record['last_outage'])
     if start < end:
-        append(db, record, stop_at, args, context, point, outage=args.get('outage'))
+        append(db, record, stop_at, args, context, point, outage=args.get('outage'), target=target)
     return finish(db, record, args)
 
 
@@ -222,6 +306,9 @@ def inspect(db, key=None):
 INTERRUPTION = {'cut': (natural, None), 'outage': (text, None)}
 ACTIONS = {
     'dispatch.plan': (plan, {'step': text, 'start': natural, 'end': natural, 'target': ratio}, {}),
+    'dispatch.order': (order, {'step': text, 'start': natural, 'cut': natural, 'resume': natural,
+                               'end': natural, 'minimum': ratio, 'total': ratio,
+                               'first_cap': ratio, 'second_cap': ratio}, {'repair': (text, None)}),
     'dispatch.settle': (settle, {'step': text, 'point': text},
                         {**INTERRUPTION, 'array': (text, None)}),
     'dispatch.offline': (offline, {'step': text, 'outage': text}, {}),
