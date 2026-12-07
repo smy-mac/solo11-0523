@@ -165,6 +165,11 @@ def event_time(db, time):
 def normalize(action, payload, required, optional):
     if not isinstance(payload, dict):
         invalid('expected JSON object')
+    # An ellipsis marker means the handler validates its own nested payload.
+    if optional is ...:
+        if 'event_id' not in payload:
+            invalid({'missing': ['event_id']})
+        return {'action': action, 'args': dict(payload)}
     fields = {'event_id': text, **required, **{k: v[0] for k, v in optional.items()}}
     extra = payload.keys() - fields.keys()
     missing = ({'event_id'} | required.keys()) - payload.keys()
@@ -177,36 +182,54 @@ def normalize(action, payload, required, optional):
     return {'action': action, 'args': args}
 
 
-def execute(db, action, payload, *, after_inventory=None):
-    from . import tracker, circuit, dispatch, fixtures
-    actions = fixtures.ACTIONS | tracker.ACTIONS | circuit.ACTIONS | dispatch.ACTIONS
+def apply_event(db, action, payload, context, *, after_inventory=None):
+    """Normalize and apply one action inside an existing transaction.
+
+    Used by the regular request path and by offline backfill posting. The
+    caller owns the transaction; a savepoint isolates business rejections so
+    sibling actions inside the same transaction keep their prior writes.
+    """
+    from . import backfill, tracker, circuit, dispatch, fixtures
+    actions = fixtures.ACTIONS | tracker.ACTIONS | circuit.ACTIONS | dispatch.ACTIONS | backfill.ACTIONS
     handler, required, optional = actions[action]
     request = normalize(action, payload, required, optional)
     args = request['args']
     event_id = args['event_id']
     encoded = dump(request)
+    previous = db.execute('SELECT request,result FROM events WHERE id=?', (event_id,)).fetchone()
+    if previous:
+        if previous[0] != encoded:
+            raise Problem('event_conflict', event_id)
+        return json.loads(previous[1]), request, False
+    seq = db.execute('INSERT INTO events(id,request,result) VALUES (?,?,?) RETURNING seq',
+                     (event_id, encoded, '{}')).fetchone()[0]
+    db.execute('SAVEPOINT business')
+    try:
+        run_context = {'seq': seq, 'after_inventory': after_inventory, **context}
+        result = {'ok': True, 'status': 0, 'seq': seq, **handler(db, args, run_context)}
+    except Problem as exc:
+        db.execute('ROLLBACK TO business')
+        if exc.result['status'] == 2:
+            raise
+        result = {**exc.result, 'seq': seq}
+    db.execute('RELEASE business')
+    db.execute('UPDATE events SET result=? WHERE seq=?', (dump(result), seq))
+    return json.loads(dump(result)), request, True
+
+
+def execute(db, action, payload, *, after_inventory=None):
+    event_id = payload.get('event_id') if isinstance(payload, dict) else None
     db.execute('BEGIN IMMEDIATE')
     try:
         previous = db.execute('SELECT request,result FROM events WHERE id=?', (event_id,)).fetchone()
         if previous:
+            handler, required, optional = fixtures_actions()[action]
+            encoded = dump(normalize(action, payload, required, optional))
             if previous[0] != encoded:
                 raise Problem('event_conflict', event_id)
             result = json.loads(previous[1])
         else:
-            seq = db.execute('INSERT INTO events(id,request,result) VALUES (?,?,?) RETURNING seq',
-                             (event_id, encoded, '{}')).fetchone()[0]
-            db.execute('SAVEPOINT business')
-            try:
-                context = {'seq': seq, 'after_inventory': after_inventory}
-                result = {'ok': True, 'status': 0, 'seq': seq, **handler(db, args, context)}
-            except Problem as exc:
-                db.execute('ROLLBACK TO business')
-                result = {**exc.result, 'seq': seq}
-                if exc.result['status'] == 2:
-                    db.execute('ROLLBACK')
-                    return exc.result
-            db.execute('RELEASE business')
-            db.execute('UPDATE events SET result=? WHERE seq=?', (dump(result), seq))
+            result, _, _ = apply_event(db, action, payload, {}, after_inventory=after_inventory)
         db.execute('COMMIT')
         return json.loads(dump(result))
     except BaseException:
@@ -215,14 +238,29 @@ def execute(db, action, payload, *, after_inventory=None):
         raise
 
 
+def fixtures_actions():
+    from . import backfill, tracker, circuit, dispatch, fixtures
+    return (fixtures.ACTIONS | tracker.ACTIONS | circuit.ACTIONS
+            | dispatch.ACTIONS | backfill.ACTIONS)
+
+
 def audit(db):
     with tempfile.TemporaryDirectory() as directory, closing(connect(Path(directory) / 'audit.db')) as replay:
         db.execute('BEGIN')
         try:
             events = db.execute('SELECT seq,request,result FROM events ORDER BY seq').fetchall()
+            posted_by_confirm = set()
+            for _, raw, _ in events:
+                request = json.loads(raw)
+                if request['action'] == 'backfill.confirm':
+                    expected = json.loads(db.execute(
+                        'SELECT result FROM events WHERE id=?', (request['args']['event_id'],)).fetchone()[0])
+                    posted_by_confirm.update(item['event_id'] for item in expected.get('posted', ()))
             for seq, raw, expected in events:
                 request = json.loads(raw)
                 action, args = request['action'], request['args']
+                if args['event_id'] in posted_by_confirm:
+                    continue
                 result = execute(replay, action, args)
                 if dump(result) != expected or execute(replay, action, args) != result:
                     raise Problem('audit_mismatch', {'seq': seq})

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from . import circuit, dispatch, fixtures, tracker
+from . import backfill, circuit, dispatch, fixtures, tracker
 from .store import Problem, WriteFault, audit, connect, dump, execute, invalid, many
 
 SYSTEMS = {'tracker': tracker, 'circuit': circuit, 'dispatch': dispatch}
@@ -19,6 +19,12 @@ def parser():
     opening.add_argument('--input', type=Path, help='local JSON opening request')
     commands.add_parser('demo', help='run linked handover exercises in an empty ledger')
     commands.add_parser('audit', help='replay and compare the accepted and rejected actions')
+    backfill_parser = commands.add_parser('backfill', help=backfill.__doc__)
+    backfill_ops = backfill_parser.add_subparsers(dest='operation', required=True)
+    review_parser = backfill_ops.add_parser('review', help='reconcile a backfill package without ledger writes')
+    review_parser.add_argument('--input', type=Path, required=True, help='local JSON backfill package')
+    confirm_parser = backfill_ops.add_parser('confirm', help='post a reviewed plan as one transaction')
+    confirm_parser.add_argument('--input', type=Path, required=True, help='local JSON confirmation request')
     for name, module in SYSTEMS.items():
         subsystem = commands.add_parser(name, help=module.__doc__)
         operations = subsystem.add_subparsers(dest='operation', required=True)
@@ -60,6 +66,15 @@ def handle(db, args):
         return fixtures.demo(db)
     if args.command == 'audit':
         return audit(db)
+    if args.command == 'backfill':
+        request = read_request(args.input)
+        if args.operation == 'review':
+            db.execute('BEGIN')
+            try:
+                return backfill.review(db, request)
+            finally:
+                db.execute('ROLLBACK')
+        return execute(db, 'backfill.confirm', request)
     if args.operation == 'fixture':
         return fixtures.independent(db, args.command, args.case)
     if args.operation == 'inspect':
