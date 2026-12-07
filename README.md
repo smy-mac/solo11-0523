@@ -31,7 +31,7 @@ python3 -B -m unittest
 
 | 命令 | 业务字段 | 前置条件和效果 |
 | --- | --- | --- |
-| `init` | `mode?`, `array?`, `time?`, `strings?`, `inventory?` | 空库。默认 `linked`、`training`、0 秒、一条 `S1:[R1,R2,R3]` 串、0 J。`mode` 还可为 `tracker`、`circuit`、`dispatch`。`strings` 是串编号到三个段名的对象，段名为 `F1` 至 `F3`、`R1` 至 `R3`，每段只接一串。调度期初库存可取 0 至 18000 J。 |
+| `init` | `mode?`, `array?`, `time?`, `strings?`, `inventory?`, `buffer_reserve?` | 空库。默认 `linked`、`training`、0 秒、一条 `S1:[R1,R2,R3]` 串、0 J。`mode` 还可为 `tracker`、`circuit`、`dispatch`。`strings` 是串编号到三个段名的对象，段名为 `F1` 至 `F3`、`R1` 至 `R3`，每段只接一串。调度期初库存可取 0 至 18000 J。`buffer_reserve` 是以焦耳计的助启留存线，仅调度库可设、范围 0 至 18000 J，缺省为 0；未配置留存线的旧账按原口径办理。 |
 | `tracker sun` | `time`, `slot` | 记录 `east`、`noon` 或 `west` 的观察，档位变化发布双排受光。 |
 | `tracker plan` | `time`, `row`, `move`, `target`, `version?` | `row` 为 `F` 或 `R`。`move` 是新计划号，`target` 是 -25、0 或 25 度。保存当前实位版本，给出按计划角度预览。 |
 | `tracker begin` | `time`, `move` | 同一实位版本、非同角且相邻两排均未锁定、均无转位占用。 |
@@ -40,9 +40,9 @@ python3 -B -m unittest
 | `circuit bypass` | `time`, `segment`, `revision`, `state` | 已接入段的当前预期旁路修订，期初为 1。`state` 为 `open` 或 `healthy`，后者也用于修复。 |
 | `circuit solve` | 无额外字段 | 求解或复用当前输入签名的工作点。结果 `point.id` 用于调度，复用时沿用原点 ID。 |
 | `dispatch plan` | `step`, `start`, `end`, `target` | 新业务步号和非空区间。可提前计划。 |
-| `dispatch settle` | `step`, `point`, `cut?`, `outage?`, `array?` | 已计划步从前沿开工，引用当前签名中合格的最优工作点。如提交中断，`cut` 须在开工与原终点之间，并提供 `outage` 回执名。`array` 若提供须匹配本站阵列名。 |
-| `dispatch offline` | `step`, `outage` | 从前沿结清已计划区间，`outage` 是停供回执名，库存保持原值，逆变回冷。 |
-| `dispatch resume` | `step`, `cursor`, `time`, `point?`, `cut?`, `outage?`, `target?`, `array?` | 原步暂停且 `cursor` 与当前游标一致。恢复时刻在游标至原终点之间。恢复发电须提供当前点，恰好恢复到终点可省略。`target` 若提供须等于原目标。继续断电可提交新的 `cut` 和 `outage`。 |
+| `dispatch settle` | `step`, `point`, `cut?`, `outage?`, `array?`, `assist_cap?`, `min_ac?`, `min_inventory?` | 已计划步从前沿开工，引用当前签名中合格的最优工作点。如提交中断，`cut` 须在开工与原终点之间，并提供 `outage` 回执名。`array` 若提供须匹配本站阵列名。三个助启字段要么全给、要么全缺。 |
+| `dispatch offline` | `step`, `outage` | 从前沿结清已计划区间，`outage` 是停供回执名，库存保持原值，逆变回冷。停供片段不接受助启字段。 |
+| `dispatch resume` | `step`, `cursor`, `time`, `point?`, `cut?`, `outage?`, `target?`, `array?`, `assist_cap?`, `min_ac?`, `min_inventory?` | 原步暂停且 `cursor` 与当前游标一致。恢复时刻在游标至原终点之间。恢复发电须提供当前点，恰好恢复到终点可省略。`target` 若提供须等于原目标。继续断电可提交新的 `cut` 和 `outage`。助启仅作用于本次恢复的带电片段，随本笔补记的停供段在被拒时不落账。 |
 | `dispatch stop` | `time`, `receipt` | 当前前沿无未完成步。`receipt` 为停机回执名。 |
 
 联办库的太阳、转位和旁路动作都在当前前沿登记，同一时刻按事件 `seq` 排序。停电后先登记断点处修复，再恢复。需要跨过空白时先计划并记录停供。独立跟踪或电路库按非递减的事件时刻受理。跟踪实位版本仅随实测角变化，锁状态通过实时互锁和自己的事件历史保留。旁路状态不变时保留本次回执，沿用原实况版本。
@@ -62,7 +62,19 @@ python3 -B -m pvshade --db "$scratch/site.db" dispatch inspect --step shift-1
 python3 -B -m pvshade --db "$scratch/site.db" audit
 ```
 
-`inspect` 提供计划、实际状态、历史修订和相应子系统的拒绝记录。电路可选 `--point` 和 `--voltage 0..36`，调度可选 `--step`。电压、电流、功率、能量、时间和角度分别用 V、A、W、J、s 和度。能量和派生时长以精确分数字符串输出。`withdrawal` 是库存取量，`charge` 是输入缓冲的直流量，`curtailed` 是弃能，`shortfall` 是目标缺口。每段记录的 `inverter_end` 包含断电回冷后的状态。所有区间使用 `[start,end)`。
+`inspect` 提供计划、实际状态、历史修订和相应子系统的拒绝记录。电路可选 `--point` 和 `--voltage 0..36`，调度可选 `--step`。电压、电流、功率、能量、时间和角度分别用 V、A、W、J、s 和度。能量和派生时长以精确分数字符串输出。`withdrawal` 是库存总取量（助启取量加普通补发取量），`assist_withdrawal` 是助启还启动债的库存取量，`ordinary_withdrawal` 是债清后的普通补发取量，`assist_startup` 是助启送到启动侧的直流能量，`assist_power` 是选定的恒定助启功率，`charge` 是输入缓冲的直流量，`curtailed` 是弃能，`shortfall` 是目标缺口。每段记录的 `inverter_end` 包含断电回冷后的状态。所有区间使用 `[start,end)`。
+
+## 助启留存线与缓冲助启
+
+`init` 的 `buffer_reserve`（焦耳）把库存分成两份：留存线以下是留给下一次冷启的电，线以上才是日常普通补发可动用的库存。库存已在线下时，光伏直供和按原规则充电照常进行，只是没有普通放电额度。未配置留存线的旧账视为零，普通补发口径不变。
+
+值班员只在 `dispatch settle` 或 `dispatch resume` 报送中同时给出三个字段时才申请缓冲助启，一次申请只管本笔要结清的带电片段：
+
+- `assist_cap`：送到逆变器启动侧的直流助启功率上限（W），允许零，也允许上限内的分数瓦。
+- `min_ac`：本段至少要交出的交流能量（J）。助启电量只用于偿还启动债，不计入交流交付。
+- `min_inventory`：结段至少要留下的库存（J）。
+
+报送人只填门槛，不指定档位或算法。账簿采用稳定的**最小助启**口径：在 `[0, assist_cap]` 内枚举目标受限与普通补发受限两个工况的边界功率，取能同时满足两项最低要求的最小恒定功率；任何候选都付不出库存或达不到门槛时，整笔拒绝（`assist_unavailable`）。选定功率与光伏同时偿还启动债，到债清或本段结束即停；助启按原放电效率 `DISCHARGE` 扣库存并记 `discharge_loss`。助启一旦发生即为放电，受原业务步方向锁约束并锁住该步后续充电；若原步已锁充电，则只允许零助启，需要正助启才能达标时拒绝（`direction_locked`）。债清后的剩余发电时间按原规则结算，普通补发仍受留存线限制。回执的 `assist` 块可核对实际助启功率、启动取量、普通补发取量以及交流交付和期末库存两项结算结果。
 
 ## 退出状态与错误码
 
@@ -77,6 +89,6 @@ python3 -B -m pvshade --db "$scratch/site.db" audit
 
 - `already_initialized`、`not_initialized`、`schema_version`、`event_conflict`、`audit_mismatch`。
 - `not_frontier`、`time_regression`、`move_exists`、`move_status`、`same_angle`、`stale_tracker`、`locked`、`motion_occupied`、`receipt_angle`、`stale_bypass`。
-- `step_exists`、`step_status`、`step_occupied`、`stale_point`、`wrong_array`、`no_positive_power`、`voltage_out_of_range`、`invalid_cut`、`stale_cursor`、`invalid_resume_time`、`target_changed`。
+- `step_exists`、`step_status`、`step_occupied`、`stale_point`、`wrong_array`、`no_positive_power`、`voltage_out_of_range`、`invalid_cut`、`stale_cursor`、`invalid_resume_time`、`target_changed`、`assist_unavailable`、`direction_locked`。
 
 有效动作和业务拒绝按提交顺序保存。审计在临时空库重放并核对动作结果、幂等结论及持久化实体。合成断电提交前缀实绩，事务故障回滚当前动作，可用原请求重试。

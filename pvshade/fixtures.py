@@ -33,8 +33,11 @@ def initialize(db, args, context):
                 'circuit': ['circuit'], 'dispatch': ['circuit', 'dispatch']}[mode]
     configured = args.get('strings', {'S1': list(r.SEGMENTS['R'])})
     inventory = Fraction(args['inventory'])
-    if inventory > r.CAPACITY or (inventory and 'dispatch' not in features):
+    reserve = Fraction(args.get('buffer_reserve', '0'))
+    if inventory > r.CAPACITY or reserve > r.CAPACITY or (inventory and 'dispatch' not in features):
         invalid('invalid opening inventory')
+    if reserve and 'dispatch' not in features:
+        invalid('buffer reserve requires dispatch')
     if 'strings' in args and 'circuit' not in features:
         invalid('tracker-only site has no electrical configuration')
     site = {'array': args['array'], 'mode': mode, 'features': features, 'configuration': 1, 'time': time}
@@ -56,15 +59,18 @@ def initialize(db, args, context):
                 db.execute('INSERT INTO bypass VALUES (?,?,?)', (segment, 1, dump(data)))
     if 'dispatch' in features:
         dispatch.save_inverter(db, inventory, r.STARTUP)
+        if reserve:
+            save(db, 'buffer_reserve', str(reserve))
         save(db, 'frontier', time)
         result['inverter'] = dispatch.inverter(db)
+        result['buffer_reserve'] = str(reserve)
     return result
 
 
 ACTIONS = {'init': (initialize, {}, {
     'mode': (choice('linked', 'tracker', 'circuit', 'dispatch'), 'linked'),
     'time': (natural, 0), 'array': (text, 'training'), 'strings': (wiring, None),
-    'inventory': (ratio, '0'),
+    'inventory': (ratio, '0'), 'buffer_reserve': (ratio, None),
 })}
 DUAL = {'S1': ['R1', 'R2', 'R3'], 'S2': ['F1', 'F2', 'F3']}
 

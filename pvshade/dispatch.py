@@ -6,7 +6,9 @@ from .store import (Problem, dump, invalid, locate, many, natural, one, ratio,
                     require, save, state, text)
 
 ENERGY = ('pv', 'startup', 'ac', 'target', 'shortfall', 'charge', 'withdrawal',
-          'direct_pv', 'inverter_dc', 'inventory_change', 'inverter_loss', 'charge_loss', 'discharge_loss', 'curtailed')
+          'direct_pv', 'inverter_dc', 'inventory_change', 'inverter_loss', 'charge_loss',
+          'discharge_loss', 'curtailed', 'assist_startup', 'assist_withdrawal')
+ASSIST_FIELDS = ('assist_cap', 'min_ac', 'min_inventory')
 
 
 def rating(voltage, power):
@@ -24,9 +26,9 @@ def verify_balance(flow):
         raise ArithmeticError('energy imbalance')
 
 
-def account(duration, target, power, inventory, debt, direction):
+def account(duration, target, power, inventory, debt, direction, reserve=0):
     """Settle one constant-power slice. None power denotes confirmed outage."""
-    target, inventory, debt = map(F, (target, inventory, debt))
+    target, inventory, debt, reserve = map(F, (target, inventory, debt, reserve))
     flow = dict.fromkeys(ENERGY, F(0))
     flow.update(inventory_start=inventory, inventory_end=inventory, target=target * duration,
                 direction=direction, startup_seconds=F(0), generating_seconds=F(0),
@@ -38,7 +40,8 @@ def account(duration, target, power, inventory, debt, direction):
         available = power * generating
         demand = min(target, r.AC_LIMIT) * generating / r.EFFICIENCY
         direct = min(available, demand)
-        withdrawal = F(0) if direction == 'charge' else min(inventory, (demand - direct) / r.DISCHARGE)
+        quota = max(inventory - reserve, F(0))
+        withdrawal = F(0) if direction == 'charge' else min(quota, (demand - direct) / r.DISCHARGE)
         charge = F(0) if direction == 'discharge' else min(available - direct,
                                                             (r.CAPACITY - inventory) / r.CHARGE)
         dc = direct + r.DISCHARGE * withdrawal
@@ -56,8 +59,151 @@ def account(duration, target, power, inventory, debt, direction):
     return flow
 
 
+def assist_request(args):
+    present = [key for key in ASSIST_FIELDS if key in args]
+    if present and len(present) != len(ASSIST_FIELDS):
+        invalid({'assist_requires': list(ASSIST_FIELDS), 'received': sorted(present)})
+    if not present:
+        return None
+    request = {key: F(args[key]) for key in ASSIST_FIELDS}
+    return request
+
+
+def assist_evaluate(duration, target, power, inventory, debt, direction, reserve, assist):
+    """Account one constant-power slice under a constant assist power (W at the startup side)."""
+    target, inventory, debt, reserve, cap = (F(target), F(inventory), F(debt), F(reserve),
+                                             assist['assist_cap'])
+    duration, power = F(duration), F(power)
+    flow = dict.fromkeys(ENERGY, F(0))
+    flow.update(inventory_start=inventory, inventory_end=inventory, target=target * duration,
+                direction=direction, debt_start=debt, debt_end=debt,
+                startup_seconds=F(0), generating_seconds=F(0), assist_power=F(0))
+    repay_rate = power + cap
+    startup_seconds = min(debt / repay_rate, duration)
+    startup = min(debt, repay_rate * duration)
+    assist_startup = cap * startup_seconds
+    assist_withdrawal = assist_startup / r.DISCHARGE
+    mid_inventory = inventory - assist_withdrawal
+    new_direction = 'discharge' if cap > 0 else direction
+    feasible = cap >= 0 and assist_withdrawal <= inventory
+    if startup < debt:
+        flow.update(pv=power * duration, startup=startup, startup_seconds=startup_seconds,
+                    assist_power=cap, assist_startup=assist_startup,
+                    assist_withdrawal=assist_withdrawal, ordinary_withdrawal=F(0),
+                    withdrawal=assist_withdrawal,
+                    debt_end=debt - startup, direction=new_direction,
+                    inventory_change=-assist_withdrawal, inventory_end=mid_inventory,
+                    discharge_loss=assist_withdrawal * (1 - r.DISCHARGE))
+        flow['shortfall'] = flow['target'] - flow['ac']
+        verify_balance(flow)
+        feasible = (feasible and flow['ac'] >= assist['min_ac']
+                    and mid_inventory >= assist['min_inventory'])
+        return flow, feasible
+    generating = duration - startup_seconds
+    available = power * generating
+    demand = min(target, r.AC_LIMIT) * generating / r.EFFICIENCY
+    direct = min(available, demand)
+    quota = max(mid_inventory - reserve, F(0))
+    ordinary = F(0) if new_direction == 'charge' else min(quota, (demand - direct) / r.DISCHARGE)
+    charge = F(0) if new_direction == 'discharge' else min(available - direct,
+                                                            (r.CAPACITY - mid_inventory) / r.CHARGE)
+    dc = direct + r.DISCHARGE * ordinary
+    ac = dc * r.EFFICIENCY
+    withdrawal = assist_withdrawal + ordinary
+    inventory_end = mid_inventory + charge * r.CHARGE - ordinary
+    final_direction = 'charge' if charge else 'discharge' if withdrawal else new_direction
+    flow.update(pv=power * duration, startup=startup, startup_seconds=startup_seconds,
+                generating_seconds=generating, assist_power=cap, assist_startup=assist_startup,
+                assist_withdrawal=assist_withdrawal, ordinary_withdrawal=ordinary,
+                withdrawal=withdrawal, ac=ac, charge=charge,
+                direct_pv=direct, inverter_dc=dc,
+                inventory_change=inventory_end - inventory, inverter_loss=dc - ac,
+                charge_loss=charge * (1 - r.CHARGE),
+                discharge_loss=withdrawal * (1 - r.DISCHARGE),
+                curtailed=available - direct - charge, inventory_end=inventory_end,
+                direction=final_direction, debt_end=F(0))
+    flow['shortfall'] = flow['target'] - flow['ac']
+    verify_balance(flow)
+    feasible = feasible and ac >= assist['min_ac'] and inventory_end >= assist['min_inventory']
+    return flow, feasible
+
+
+def choose_assist(duration, target, power, inventory, debt, direction, reserve, assist):
+    """Pick the smallest constant assist power that clears both settlement floors.
+
+    The request carries only floors, never a gearbox: the stable house default is
+    minimum assist. Every feasible candidate is evaluated; if none clears both the
+    minimum AC energy and minimum closing inventory, the whole submission is refused.
+    """
+    duration, target, power, inventory, debt = (F(duration), F(target), F(power),
+                                                F(inventory), F(debt))
+    reserve, cap, min_ac = F(reserve), assist['assist_cap'], assist['min_ac']
+    # A step already locked to charge cannot take any positive assist discharge:
+    # assist is itself a discharge that flips the original-step lock. A zero-power
+    # application is still admissible and leaves the charge direction untouched.
+    charge_locked = direction == 'charge'
+    candidates = {F(0)}
+    if not charge_locked:
+        startup_rate = power + cap
+        if startup_rate * duration >= debt:
+            # Target-limited regime: ordinary withdrawal stays at zero and direct
+            # PV covers demand after the debt clears. Demand scales with generating
+            # time g = T - D/(p+a), so delivered AC is q*g where q = min(target,
+            # AC_LIMIT). Solving q*(T - D/(p+a)) = min_ac gives the smallest power
+            # that still meets the AC floor.
+            ac_rate = min(target, r.AC_LIMIT)
+            denominator = duration - min_ac / ac_rate
+            if denominator > 0:
+                a_target = debt / denominator - power
+                if F(0) <= a_target <= cap:
+                    candidates.add(a_target)
+            # Withdrawal-limited regime: the ordinary quota (inventory above the
+            # reserve line) is fully used, so AC no longer grows with assist power.
+            # Boundary where assist withdrawal alone reaches the quota:
+            # a*D/(DISCHARGE*(p+a)) = inventory - reserve.
+            quota = max(inventory - reserve, F(0))
+            cover_denominator = debt - r.DISCHARGE * quota
+            if cover_denominator > 0:
+                a_cover = r.DISCHARGE * quota * power / cover_denominator
+                if F(0) <= a_cover <= cap:
+                    candidates.add(a_cover)
+    checked = []
+    for chosen in sorted(candidates):
+        trial = dict(assist, assist_cap=chosen)
+        flow, feasible = assist_evaluate(duration, target, power, inventory, debt, direction,
+                                         reserve, trial)
+        checked.append(str(chosen))
+        if feasible:
+            flow['assist_candidates'] = checked
+            return flow
+    if charge_locked:
+        # The only admissible power under a charge lock is zero; if that cannot
+        # clear the floors, a positive assist discharge would be required.
+        raise Problem('direction_locked', {'step_direction': 'charge', 'candidates': checked})
+    raise Problem('assist_unavailable', {'cap': str(cap), 'min_ac': str(min_ac),
+                                         'min_inventory': str(assist['min_inventory']),
+                                         'candidates': checked})
+
+
 def inverter(db):
     return state(db, 'inverter')
+
+
+def buffer_reserve(db):
+    """Joule line reserved for the next cold start; legacy ledgers implicitly use zero."""
+    saved = state(db, 'buffer_reserve')
+    return F(saved) if saved is not None else F(0)
+
+
+def assist_summary(flow):
+    return {
+        'assist_power': str(flow['assist_power']),
+        'startup_withdrawal': str(flow['assist_withdrawal']),
+        'ordinary_withdrawal': str(flow['ordinary_withdrawal']),
+        'assist_startup_energy': str(flow['assist_startup']),
+        'ac': str(flow['ac']),
+        'inventory_end': str(flow['inventory_end']),
+    }
 
 
 def save_inverter(db, inventory, debt):
@@ -120,22 +266,32 @@ def cutoff(args, start, end):
     return args['cut']
 
 
-def append(db, record, end, args, context, point=None, *, outage=None):
+def append(db, record, end, args, context, point=None, *, outage=None, assist=None):
     start = record['cursor']
     before = inverter(db)
     power = point['selected']['power'] if point else None
-    flow = account(end - start, record['target'], power, before['inventory'], before['debt'], record['direction'])
+    if point is None:
+        flow = account(end - start, record['target'], power, before['inventory'], before['debt'],
+                       record['direction'])
+    elif assist is None:
+        flow = account(end - start, record['target'], power, before['inventory'], before['debt'],
+                       record['direction'], buffer_reserve(db))
+    else:
+        flow = choose_assist(end - start, record['target'], power, before['inventory'],
+                             before['debt'], record['direction'], buffer_reserve(db), assist)
     save_inverter(db, flow['inventory_end'], r.STARTUP if outage else flow['debt_end'])
     if context['after_inventory'] is not None:
         context['after_inventory']()
     fragment = {'start': start, 'end': end, 'kind': 'powered' if point else 'offline',
                 'point': point['id'] if point else None, 'signature': point['signature'] if point else None,
                 'event_id': args['event_id'], 'seq': context['seq'], 'outage': outage, 'power': power,
+                'assist': assist,
                 'inverter_start': before, 'inverter_end': inverter(db), **flow}
     db.execute('INSERT INTO fragments VALUES (?,?,?,?,?)',
                (record['step'], start, fragment['point'], args['event_id'], dump(fragment)))
     record.update(cursor=end, direction=flow['direction'])
     save(db, 'frontier', end)
+    return fragment
 
 
 def report(db, record):
@@ -163,12 +319,18 @@ def settle(db, args, context):
     assert_start(db, record)
     end = cutoff(args, record['start'], record['end'])
     point = accepted_point(db, record, args['point'], args.get('array'))
-    append(db, record, end, args, context, point, outage=args.get('outage'))
-    return finish(db, record, args)
+    assist = assist_request(args)
+    fragment = append(db, record, end, args, context, point, outage=args.get('outage'), assist=assist)
+    result = finish(db, record, args)
+    if assist is not None:
+        result['assist'] = assist_summary(fragment)
+    return result
 
 
 def offline(db, args, context):
     require(db, 'dispatch')
+    if assist_request(args) is not None:
+        invalid('assist only applies to a powered interval')
     record = step(db, args['step'])
     assert_start(db, record)
     append(db, record, record['end'], args, context, outage=args['outage'])
@@ -193,11 +355,20 @@ def resume(db, args, context):
         raise Problem('wrong_array', args['array'])
     if start < end or 'point' in args:
         point = accepted_point(db, record, args.get('point'))
+    assist = assist_request(args)
+    if assist is not None and point is None:
+        invalid('assist only applies to a powered interval')
     if cursor < start:
         append(db, record, start, args, context, outage=record['last_outage'])
     if start < end:
-        append(db, record, stop_at, args, context, point, outage=args.get('outage'))
-    return finish(db, record, args)
+        fragment = append(db, record, stop_at, args, context, point, outage=args.get('outage'),
+                          assist=assist)
+    else:
+        fragment = None
+    result = finish(db, record, args)
+    if assist is not None:
+        result['assist'] = assist_summary(fragment)
+    return result
 
 
 def stop(db, args, context):
@@ -220,13 +391,14 @@ def inspect(db, key=None):
 
 
 INTERRUPTION = {'cut': (natural, None), 'outage': (text, None)}
+ASSIST = {'assist_cap': (ratio, None), 'min_ac': (ratio, None), 'min_inventory': (ratio, None)}
 ACTIONS = {
     'dispatch.plan': (plan, {'step': text, 'start': natural, 'end': natural, 'target': ratio}, {}),
     'dispatch.settle': (settle, {'step': text, 'point': text},
-                        {**INTERRUPTION, 'array': (text, None)}),
-    'dispatch.offline': (offline, {'step': text, 'outage': text}, {}),
+                        {**INTERRUPTION, 'array': (text, None), **ASSIST}),
+    'dispatch.offline': (offline, {'step': text, 'outage': text}, {**ASSIST}),
     'dispatch.resume': (resume, {'step': text, 'cursor': natural, 'time': natural},
                         {**INTERRUPTION, 'target': (ratio, None), 'point': (text, None),
-                         'array': (text, None)}),
+                         'array': (text, None), **ASSIST}),
     'dispatch.stop': (stop, {'time': natural, 'receipt': text}, {}),
 }
